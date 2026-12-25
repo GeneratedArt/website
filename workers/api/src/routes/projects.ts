@@ -3,6 +3,7 @@ import { z } from "zod";
 import { ulid } from "ulid";
 import type { Env, Variables } from "../lib/env";
 import { requireAuth, requireRole, requireInternal } from "../lib/middleware";
+import { enqueuePreview } from "../lib/preview";
 import { audit } from "../lib/audit";
 import { createArtRepo, writeCodeowners, protectMainBranch } from "../lib/github-app";
 
@@ -273,23 +274,8 @@ projectRoutes.post("/:slug/preview", requireAuth, async (c) => {
   } catch (err) {
     return c.json({ error: "invalid_input", detail: (err as Error).message }, 400);
   }
-  const project = await c.env.DB.prepare(
-    `SELECT id, github_repo, release_tag FROM projects WHERE slug = ?`
-  )
-    .bind(slug)
-    .first<{ id: string; github_repo: string; release_tag: string | null }>();
-  if (!project) return c.json({ error: "not_found" }, 404);
-  const r2Key = `previews/${slug}/${parsed.token_hash}.png`;
-  await c.env.RENDER_QUEUE.send({
-    type: "preview",
-    project_id: project.id,
-    slug,
-    repo: project.github_repo,
-    tag: project.release_tag,
-    token_hash: parsed.token_hash,
-    r2_key: r2Key,
-    requested_by: userId,
-  });
-  await audit(c.env, userId, "project.preview.queue", project.id, { token_hash: parsed.token_hash });
-  return c.json({ queued: true, r2_key: r2Key, eta_seconds: 30 });
+  const result = await enqueuePreview(c.env, slug, parsed, userId, c.get("userRole"));
+  if (!result.ok) return c.json({ error: result.error }, result.status);
+  await audit(c.env, userId, "project.preview.queue", result.projectId, { token_hash: parsed.token_hash });
+  return c.json({ queued: true, r2_key: result.key, eta_seconds: 30 });
 });

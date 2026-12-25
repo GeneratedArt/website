@@ -4,14 +4,14 @@
  * Consumes the RENDER_QUEUE. For each job:
  *   - opens https://renderer.generatedart.com/render?cid=...&hash=... in
  *     Cloudflare Browser Rendering at 2048×2048
- *   - waits for `ga:preview` postMessage (or a hard timeout)
+ *   - waits for `ga:preview` postMessage (timeout rejects ad-hoc previews)
  *   - screenshots PNG and writes to R2 at `captures/<contract>/<tokenId>.png`
  *     (or `previews/<slug>/<token_hash>.png` for ad-hoc preview jobs)
  *   - PATCHes editions.preview_r2_key for mint-triggered jobs
  *
  * Two job shapes are accepted:
  *   { type: 'mint', contract, token_id, cid, hash }
- *   { type: 'preview', slug, token_hash, repo, tag, r2_key }
+ *   { type: 'preview', slug, token_hash, cid, repo, tag, r2_key }
  */
 import puppeteer, { type BrowserWorker } from "@cloudflare/puppeteer";
 
@@ -39,7 +39,7 @@ interface PreviewJob {
   repo: string;
   tag: string | null;
   r2_key: string;
-  cid?: string;
+  cid: string;
 }
 
 type Job = MintJob | PreviewJob;
@@ -49,9 +49,11 @@ const MAX_WAIT_MS = 30_000;
 const FRAMES_AFTER_PREVIEW = 4;
 
 async function captureOne(env: Env, job: Job): Promise<{ key: string; bytes: number }> {
-  const cid = job.type === "mint" ? job.cid : job.cid;
+  const cid = job.cid;
   const hash = job.type === "mint" ? job.hash : job.token_hash;
-  if (!cid) throw new Error(`no cid for job ${JSON.stringify(job)}`);
+  if (!cid || (job.type === "preview" && !/^[A-Za-z0-9]{10,120}$/.test(cid))) {
+    throw new Error("invalid bundle identifier");
+  }
 
   const url = `${env.RENDERER_BASE.replace(/\/$/, "")}/render?cid=${encodeURIComponent(
     cid
@@ -67,17 +69,19 @@ async function captureOne(env: Env, job: Job): Promise<{ key: string; bytes: num
     // We listen on the page's console-bridge equivalent: inject a script that
     // resolves a global promise when the message lands, then `evaluate` it.
     await page.evaluateOnNewDocument(() => {
-      (self as any).__gaPreviewReady = new Promise<void>((resolve) => {
+      (self as any).__gaPreviewReady = new Promise<boolean>((resolve) => {
         self.addEventListener("message", (e: MessageEvent) => {
-          if ((e.data as any)?.type === "ga:preview") resolve();
+          if (Object.is(e.source, self) && e.data?.type === "ga:preview") resolve(true);
         });
-        // Hard cap — we still capture even if the bundle never signals.
-        setTimeout(resolve, 25_000);
+        setTimeout(() => resolve(false), 25_000);
       });
     });
 
-    await page.goto(url, { waitUntil: "networkidle0", timeout: MAX_WAIT_MS });
-    await page.evaluate(() => (self as any).__gaPreviewReady);
+    const response = await page.goto(url, { waitUntil: "networkidle0", timeout: MAX_WAIT_MS });
+    if (job.type === "preview" && !response?.ok()) throw new Error("preview navigation failed");
+    const ready = await page.evaluate(() => (self as any).__gaPreviewReady);
+    // Preserve the existing mint fallback. Ad-hoc previews require the SDK signal.
+    if (job.type === "preview" && ready !== true) throw new Error("preview not ready");
     // Settle a few RAFs after preview-ready before screenshotting.
     await page.evaluate(
       (n: number) =>
@@ -128,8 +132,9 @@ export default {
         if (job.type === "mint") await processMintJob(env, job, key);
         console.log(`captured ${job.type} → r2://${key} (${bytes}B)`);
         msg.ack();
-      } catch (err) {
-        console.error(`capture failed`, job, (err as Error).message);
+      } catch {
+        // Browser exceptions can contain URLs. Never log the queue payload.
+        console.error("capture failed", job.type === "mint" ? "mint" : "preview");
         // Let the queue retry per its policy. After max retries it lands in the DLQ.
         msg.retry({ delaySeconds: 30 });
       }
